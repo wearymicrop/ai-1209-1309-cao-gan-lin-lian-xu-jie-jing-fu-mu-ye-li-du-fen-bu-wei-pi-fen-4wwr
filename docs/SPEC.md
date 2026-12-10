@@ -53,7 +53,7 @@
 - `GET /healthz` -> `200 {"ok": true, "policy_id": "...", "revision_no": N, "ckpt_key": "..."}`
 - `GET /routes` -> `200 {"routes": [...]}`
 - `GET /cryst/v1/policy` -> `200 {CrystalPolicyRev JSON}`
-- `GET /cryst/v1/quarantine` -> `200 {"count": N, "records": [...]}`
-- `POST /cryst/v1/kettles/fold` -> 接收 `dedup_key`, `window_floor_ts`, `window_ceil_ts`, `snapshots`；返回折叠 PSD、更新参数与检查点键。
+- `GET /cryst/v1/quarantine` -> `200 {"count": N, "records": [...]}`（仅含未撤回的现行隔离记录）
+- `POST /cryst/v1/kettles/fold` -> 接收 `dedup_key`, `window_floor_ts`, `window_ceil_ts`, `snapshots`；返回折叠 PSD、更新参数与检查点键。细晶裁决后均匀度不达标（健康批次占比 < 0.5）时保留上一版粒径参数，响应含 `params_held: true` 与 `hold_reason` 裁决依据。
 - `POST /cryst/v1/kettles/verify` -> 接收 `window_floor_ts`, `window_ceil_ts`, `snapshots`；返回批前批后对账与五态等价报告。
-- `POST /cryst/v1/kettles/retract` -> 接收 `campaign_lot`, `note`；撤回指定生产批次并返回回滚后检查点。
+- `POST /cryst/v1/kettles/retract` -> 接收 `campaign_lot`, `note`；撤回指定生产批次，回滚检查点、清除幂等键与相关隔离记录并释放检查点键，返回回滚后检查点与 `cleared_quarantine` 清理计数；撤回后以相同载荷重提将得到与未发生故障一致的封存结果。

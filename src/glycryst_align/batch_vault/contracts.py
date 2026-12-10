@@ -126,6 +126,7 @@ class RetractOutcome(NamedTuple):
     retracted_keys: tuple[str, ...]
     restored_ckpt: VaultCheckpoint
     note: str
+    cleared_quarantine: int = 0
 
 
 class TraceRow(NamedTuple):

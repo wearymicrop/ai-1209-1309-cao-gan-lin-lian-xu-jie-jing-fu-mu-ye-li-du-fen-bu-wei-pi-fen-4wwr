@@ -12,6 +12,7 @@ from glycryst_align.sieve_scale.contracts import RationalKettleSample
 SEEDING_FINES_CEIL = 0.40
 SEEDING_ERR_CEIL = 42.0
 UNIFORMITY_SAFE_MIN = 0.50
+PERSISTED_VERDICTS = ("QUARANTINE", "DOWNWEIGHT")
 
 
 class FinesArbiterService:
@@ -74,12 +75,8 @@ class FinesArbiterService:
             weights[lot] = factor
             if verdict == "QUARANTINE":
                 quarantined.append(lot)
-                if persist_records:
-                    self._vault.save_quarantine(lot, ",".join(kettles), pol.policy_id, code, mean_fines, verdict)
             elif verdict == "DOWNWEIGHT":
                 downweighted.append(lot)
-                if persist_records:
-                    self._vault.save_quarantine(lot, ",".join(kettles), pol.policy_id, code, mean_fines, verdict)
             elif verdict == "SEEDING_PROTECTED":
                 seeding_ok.append(lot)
 
@@ -99,7 +96,7 @@ class FinesArbiterService:
 
         kept = len(buckets) - len(quarantined)
         share = kept / len(buckets)
-        return FinesArbitrationReport(
+        report = FinesArbitrationReport(
             policy_id=pol.policy_id,
             verdicts=tuple(verdicts),
             lot_weights=weights,
@@ -109,6 +106,26 @@ class FinesArbiterService:
             uniformity_safe=share >= UNIFORMITY_SAFE_MIN,
             healthy_lot_share=round(share, 4),
         )
+        if persist_records:
+            self.persist_report(report)
+        return report
+
+    def persist_report(self, report: FinesArbitrationReport) -> int:
+        """Write quarantine vault rows for a report's QUARANTINE/DOWNWEIGHT verdicts."""
+        saved = 0
+        for verdict in report.verdicts:
+            if verdict.verdict not in PERSISTED_VERDICTS:
+                continue
+            self._vault.save_quarantine(
+                verdict.campaign_lot,
+                ",".join(verdict.kettle_codes),
+                report.policy_id,
+                verdict.burst_code,
+                verdict.mean_fines_ratio,
+                verdict.verdict,
+            )
+            saved += 1
+        return saved
 
     @staticmethod
     def _judge_campaign(

@@ -229,22 +229,48 @@ class BatchVaultRepository:
                     break
             if cut_seq is None:
                 raise LookupError(f"campaign_lot {campaign_lot} not present in LIVE checkpoints")
-            dropped_keys = [str(r["ckpt_key"]) for r in live_rows if int(r["row_seq"]) >= cut_seq]
-            dropped_dedups = [str(r["dedup_key"]) for r in live_rows if int(r["row_seq"]) >= cut_seq]
+            dropped_rows = [r for r in live_rows if int(r["row_seq"]) >= cut_seq]
+            dropped_keys = [str(r["ckpt_key"]) for r in dropped_rows]
+            dropped_dedups = [str(r["dedup_key"]) for r in dropped_rows]
+            dropped_lots = sorted({lot for r in dropped_rows for lot in json.loads(r["lots_json"])})
+            # Mark rolled-back snapshots RETRACTED and free their ckpt_key so a
+            # post-retraction resubmission seals the identical key without a
+            # UNIQUE collision, exactly as if the fault never happened.
             self._cx.execute(
-                "UPDATE cryst_vault_ckpts SET lifecycle = 'RETRACTED' WHERE policy_id = ? AND row_seq >= ? AND lifecycle = 'LIVE'",
+                "UPDATE cryst_vault_ckpts SET lifecycle = 'RETRACTED', "
+                "ckpt_key = ckpt_key || ':retracted:' || row_seq "
+                "WHERE policy_id = ? AND row_seq >= ? AND lifecycle = 'LIVE'",
                 (pid, cut_seq),
             )
             for dk in dropped_dedups:
                 self._cx.execute("DELETE FROM cryst_dedup_keys WHERE dedup_key = ?", (dk,))
+            cleared_q = 0
+            if dropped_lots:
+                marks = ", ".join("?" for _ in dropped_lots)
+                cur = self._cx.execute(
+                    f"DELETE FROM cryst_quarantined_kettles WHERE policy_id = ? AND campaign_lot IN ({marks})",
+                    (pid, *dropped_lots),
+                )
+                cleared_q = int(cur.rowcount) if cur.rowcount is not None else 0
             fallback = self._cx.execute(
                 "SELECT * FROM cryst_vault_ckpts WHERE policy_id = ? AND lifecycle = 'LIVE' ORDER BY row_seq DESC LIMIT 1",
                 (pid,),
             ).fetchone()
             if fallback is None:
                 raise VaultLockConflict(f"cannot retract {campaign_lot}: baseline checkpoint missing")
-            self._emit_trace("CAMPAIGN_RETRACTED", campaign_lot, pid, {"dropped": dropped_keys, "note": note}, now_ts)
-        return RetractOutcome(campaign_lot, tuple(dropped_keys), self._to_ckpt(fallback), note)
+            self._emit_trace(
+                "CAMPAIGN_RETRACTED",
+                campaign_lot,
+                pid,
+                {
+                    "dropped": dropped_keys,
+                    "note": note,
+                    "cleared_lots": dropped_lots,
+                    "cleared_quarantine": cleared_q,
+                },
+                now_ts,
+            )
+        return RetractOutcome(campaign_lot, tuple(dropped_keys), self._to_ckpt(fallback), note, cleared_q)
 
     def save_quarantine(
         self,

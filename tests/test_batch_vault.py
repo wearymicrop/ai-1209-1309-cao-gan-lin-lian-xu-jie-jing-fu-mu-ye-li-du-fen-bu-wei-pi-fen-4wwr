@@ -112,6 +112,62 @@ class TestBatchVault(unittest.TestCase):
         finally:
             repo.dispose()
 
+    def test_retraction_clears_quarantine_and_frees_ckpt_key_for_resubmit(self) -> None:
+        repo = BatchVaultRepository(":memory:")
+        try:
+            repo.activate_policy(_pol())
+            base = repo.latest_ckpt("cryst-p1")
+            dig = repo.fingerprint_payload({"s": 1})
+            c1 = repo.seal_checkpoint(
+                "dk-r", "cryst-p1", base.ckpt_key, ("camp-q",), (-11.0, -8.0, 6.0), 164.0, 3, dig, {"ok": 1}
+            )
+            repo.save_quarantine("camp-q", "K01", "cryst-p1", "FINES_NUCLEATION_BURST", 0.5, "QUARANTINE")
+            self.assertEqual(len(repo.read_quarantine()), 1)
+
+            res = repo.retract_campaign("camp-q", note="late_burst")
+            self.assertEqual(res.cleared_quarantine, 1)
+            self.assertEqual(repo.read_quarantine(), [])
+            self.assertIsNone(repo.check_dedup("dk-r"))
+
+            # Resubmission seals the identical ckpt_key instead of colliding
+            # with the retracted row, matching the no-fault outcome.
+            c2 = repo.seal_checkpoint(
+                "dk-r", "cryst-p1", base.ckpt_key, ("camp-q",), (-11.0, -8.0, 6.0), 164.0, 3, dig, {"ok": 1}
+            )
+            self.assertEqual(c2.ckpt_key, c1.ckpt_key)
+            self.assertEqual(repo.latest_ckpt("cryst-p1").ckpt_key, c1.ckpt_key)
+
+            # Rolled-back snapshot remains auditable as RETRACTED under a freed key.
+            rows = repo._cx.execute(
+                "SELECT ckpt_key, lifecycle FROM cryst_vault_ckpts WHERE lifecycle = 'RETRACTED'"
+            ).fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(str(rows[0]["ckpt_key"]).startswith(c1.ckpt_key + ":retracted:"))
+        finally:
+            repo.dispose()
+
+    def test_retraction_only_clears_quarantine_of_rolled_back_lots(self) -> None:
+        repo = BatchVaultRepository(":memory:")
+        try:
+            repo.activate_policy(_pol())
+            base = repo.latest_ckpt("cryst-p1")
+            c1 = repo.seal_checkpoint(
+                "dk-1", "cryst-p1", base.ckpt_key, ("camp-a",), (-11.0, -8.0, 6.0), 164.0, 3, repo.fingerprint_payload({"s": 1}), {}
+            )
+            repo.seal_checkpoint(
+                "dk-2", "cryst-p1", c1.ckpt_key, ("camp-b",), (-10.0, -7.5, 6.1), 163.0, 6, repo.fingerprint_payload({"s": 2}), {}
+            )
+            repo.save_quarantine("camp-a", "K01", "cryst-p1", "MODERATE_FINES_DRIFT", 0.3, "DOWNWEIGHT")
+            repo.save_quarantine("camp-b", "K02", "cryst-p1", "FINES_NUCLEATION_BURST", 0.55, "QUARANTINE")
+
+            res = repo.retract_campaign("camp-b", note="late_burst")
+            self.assertEqual(res.cleared_quarantine, 1)
+            remaining = repo.read_quarantine()
+            self.assertEqual(len(remaining), 1)
+            self.assertEqual(remaining[0].campaign_lot, "camp-a")
+        finally:
+            repo.dispose()
+
     def test_quarantine_and_trace_persistence(self) -> None:
         repo = BatchVaultRepository(":memory:")
         try:

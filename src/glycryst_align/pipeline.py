@@ -7,7 +7,7 @@ from typing import Any, Sequence
 from glycryst_align.batch_vault.contracts import CrystalPolicyRev, VaultLockConflict
 from glycryst_align.batch_vault.service import BatchVaultRepository
 from glycryst_align.crystal_check.service import CrystalCheckService
-from glycryst_align.fines_arbiter.service import FinesArbiterService
+from glycryst_align.fines_arbiter.service import UNIFORMITY_SAFE_MIN, FinesArbiterService
 from glycryst_align.granule_accum.service import GranuleAccumService
 from glycryst_align.kettle_fold.service import KettleFoldService
 from glycryst_align.mother_intake.contracts import KettleSnapshot, TimeBounds
@@ -104,7 +104,7 @@ class CrystallizerCoordinator:
             params=prev_ckpt.params,
             intercept=prev_ckpt.intercept,
             policy=pol,
-            persist_records=True,
+            persist_records=False,
         )
 
         epoch = self.accum.begin_epoch(pol.policy_id)
@@ -121,12 +121,20 @@ class CrystallizerCoordinator:
             epoch = self.accum.absorb_carry(epoch, carry)
 
         upd = self.accum.finalize_step(epoch, policy=pol)
+        # Uniformity gate: when fines bursts sweep the majority of campaign lots,
+        # the surviving minority must not steer the D50 model; hold prior params.
+        params_held = not arb.uniformity_safe
+        if params_held:
+            upd = upd._replace(new_params=prev_ckpt.params, new_intercept=prev_ckpt.intercept)
         psd = (
             self.folder.readout(epoch.carry)
             if epoch.carry is not None
             else self.folder.fold_samples((), epoch.base_params, epoch.base_intercept, pol.policy_id)
         )
         seen_total = prev_ckpt.seen_kettles + upd.active_kettles
+        # Quarantined lots contribute zero fold weight but stay bound to this
+        # checkpoint so a late retraction can still locate and roll it back.
+        sealed_lots = tuple(sorted(set(upd.campaign_lots) | set(arb.quarantined_lots)))
         reply: dict[str, Any] = {
             "dedup_key": dedup_key,
             "policy_id": pol.policy_id,
@@ -142,19 +150,36 @@ class CrystallizerCoordinator:
             "psd_metrics": psd.to_json_obj(),
             "update": upd.to_json_obj(),
             "fines_arbiter": arb.to_json_obj(),
+            "params_held": params_held,
             "seen_kettles_total": seen_total,
         }
+        if params_held:
+            reply["hold_reason"] = {
+                "code": "UNIFORMITY_SAFE_CHECK_FAILED",
+                "healthy_lot_share": arb.healthy_lot_share,
+                "uniformity_safe_min": UNIFORMITY_SAFE_MIN,
+                "quarantined_lots": list(arb.quarantined_lots),
+                "downweighted_lots": list(arb.downweighted_lots),
+                "detail": (
+                    "fines burst swept the majority of campaign lots "
+                    f"(healthy share {arb.healthy_lot_share} < {UNIFORMITY_SAFE_MIN}); "
+                    "previous D50 parameters retained"
+                ),
+            }
         sealed = self.vault.seal_checkpoint(
             dedup_key=dedup_key,
             policy_id=pol.policy_id,
             expected_prev_key=prev_ckpt.ckpt_key,
-            campaign_lots=upd.campaign_lots,
+            campaign_lots=sealed_lots,
             params=upd.new_params,
             intercept=upd.new_intercept,
             seen_kettles=seen_total,
             digest_hex=digest,
             reply_payload=reply,
         )
+        # Persist isolation records only after the checkpoint seals: a conflicting
+        # fold must not leave residual quarantine rows behind.
+        self.arbiter.persist_report(arb)
         reply["ckpt_key"] = sealed.ckpt_key
         reply["row_seq"] = sealed.row_seq
         return reply
@@ -166,6 +191,7 @@ class CrystallizerCoordinator:
             "note": out.note,
             "retracted_keys": list(out.retracted_keys),
             "restored_ckpt": out.restored_ckpt.to_json_obj(),
+            "cleared_quarantine": out.cleared_quarantine,
         }
 
     def readiness(self) -> dict[str, Any]:
